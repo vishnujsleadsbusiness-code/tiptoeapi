@@ -43,6 +43,8 @@ export interface Product extends BaseEntity {
   colors: ColorOption[];
   sizeStock: Record<string, number>;
   colorStock: Record<string, number>;
+  /** Stock per size and colour together ({ "8": { Red: 5 } }). sizeStock, colorStock and stock are its totals. Older products don't have it. */
+  variantStock?: Record<string, Record<string, number>>;
   stock: number;
   lowStockThreshold: number;
   material: string;

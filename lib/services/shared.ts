@@ -1,5 +1,6 @@
 import type { Collection } from "../collections";
 import type { Doc, Tx } from "../db";
+import { ApiError } from "../http";
 import type { Activity, ActivityType, AppNotification, Product, StockAdjustmentType, StockHistoryEntry } from "../types";
 
 export function uid(prefix = "") {
@@ -52,12 +53,64 @@ export class ChangeSet {
   }
 }
 
-/** Changes one size or colour count of a product (in memory) and writes the stock history line. */
+/** Size totals, colour totals and total stock worked out from the size + colour counts. */
+export function rollUp(vs: Record<string, Record<string, number>>, sizes: string[], colors: string[]) {
+  const sizeStock: Record<string, number> = {};
+  const colorStock: Record<string, number> = Object.fromEntries(colors.map((c) => [c, 0]));
+  for (const s of sizes) {
+    let total = 0;
+    for (const [c, q] of Object.entries(vs[s] ?? {})) {
+      total += q;
+      colorStock[c] = (colorStock[c] ?? 0) + q;
+    }
+    sizeStock[s] = total;
+  }
+  return { sizeStock, colorStock, stock: Object.values(sizeStock).reduce((a, b) => a + b, 0) };
+}
+
+/**
+ * Changes one stock count of a product (in memory) and writes the stock history line.
+ * Products with stock per size + colour (variantStock) change one size + colour: variantKind "size",
+ * variantKey the size and `color` the colour (may be left out when the size has only one colour).
+ * Older products change one size count or one colour count.
+ */
 export function applyStock(
   changes: ChangeSet,
   product: Product,
-  a: { variantKind: "size" | "color"; variantKey: string; type: StockAdjustmentType; quantity: number; reason: string; by: string; at: string },
+  a: { variantKind: "size" | "color"; variantKey: string; color?: string; type: StockAdjustmentType; quantity: number; reason: string; by: string; at: string },
 ) {
+  if (product.variantStock) {
+    if (a.variantKind !== "size") throw new ApiError(400, `Choose a size and colour for ${product.name}`);
+    const size = a.variantKey;
+    if (!product.sizes.includes(size)) throw new ApiError(400, `${product.name} has no size ${size}`);
+    const row = product.variantStock[size] ?? {};
+    const only = Object.keys(row).length === 1 ? Object.keys(row)[0] : undefined;
+    const color = a.color ?? only;
+    if (!color) throw new ApiError(400, `Choose a colour for size ${size} of ${product.name}`);
+    if (!product.colors.some((c) => c.name === color)) throw new ApiError(400, `${product.name} has no colour ${color}`);
+    const before = row[color] ?? 0;
+    const after = a.type === "add" ? before + a.quantity : a.type === "remove" ? Math.max(0, before - a.quantity) : a.quantity;
+    const variantStock = { ...product.variantStock, [size]: { ...row, [color]: after } };
+    const totals = rollUp(variantStock, product.sizes, product.colors.map((c) => c.name));
+    const next: Product = { ...product, variantStock, ...totals };
+    if ("updatedAt" in product) next.updatedAt = a.at;
+    changes.put("stock-history", {
+      id: uid("stk_"),
+      productId: product.id,
+      productName: product.name,
+      sku: product.sku,
+      variant: `Size ${size} · ${color}`,
+      type: a.type,
+      quantity: a.quantity,
+      before,
+      after,
+      reason: a.reason,
+      by: a.by,
+      createdAt: a.at,
+    } satisfies StockHistoryEntry);
+    return { product: next, before, after };
+  }
+
   const map = { ...(a.variantKind === "size" ? product.sizeStock : product.colorStock) };
   const before = map[a.variantKey] ?? 0;
   const after = a.type === "add" ? before + a.quantity : a.type === "remove" ? Math.max(0, before - a.quantity) : a.quantity;
