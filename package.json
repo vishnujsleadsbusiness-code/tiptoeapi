@@ -3,15 +3,23 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev --port 4010",
     "build": "next build",
-    "start": "next start",
-    "lint": "eslint"
+    "start": "next start --port 4010",
+    "lint": "eslint",
+    "typecheck": "tsc --noEmit",
+    "migrate:firebase-to-mysql": "node scripts/migrate.mjs firebase mysql",
+    "migrate:mysql-to-firebase": "node scripts/migrate.mjs mysql firebase",
+    "start:render": "next start --hostname 0.0.0.0 --port $PORT"
   },
   "dependencies": {
+    "firebase-admin": "^14.7.0",
+    "jose": "^6.3.1",
+    "mysql2": "^3.27.0",
     "next": "16.5.3",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",
@@ -22,5 +30,8 @@
     "eslint-config-next": "16.5.3",
     "tailwindcss": "4.3.3",
     "typescript": "^5"
+  },
+  "engines": {
+    "node": ">=20.9.0"
   }
 }

@@ -1,0 +1,35 @@
+# Render blueprint for the TIPTOE API (render.com → New → Blueprint).
+# Secrets are marked sync: false — Render asks you to type them in; they are never stored in git.
+services:
+  - type: web
+    name: tiptoeapi
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start:render
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 22.12.0
+      - key: FIREBASE_DATABASE
+        value: "true"
+      - key: FIREBASE_PROJECT_ID
+        value: tiptoe-dfd50
+      - key: FIREBASE_CLIENT_EMAIL
+        sync: false
+      - key: FIREBASE_PRIVATE_KEY
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_NAME
+        value: Admin
+      - key: ADMIN_PANEL_URL
+        sync: false
+      - key: ALLOW_LOCALHOST
+        value: "false"
+      - key: DEMO_PASSWORD_RESET
+        value: "false"
