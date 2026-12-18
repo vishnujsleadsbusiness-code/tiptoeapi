@@ -29,9 +29,11 @@ export class ChangeSet {
     return doc;
   }
 
+  /** Activity log is no longer saved in the database (the record is made but not stored). */
   activity(type: ActivityType, message: string, at: string) {
     const a: Activity = { id: uid("act_"), type, message, createdAt: at };
-    return this.put("activities", a);
+    // return this.put("activities", a);
+    return a;
   }
 
   notify(n: Omit<AppNotification, "id" | "read" | "createdAt">, at: string) {
