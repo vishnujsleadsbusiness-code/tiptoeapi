@@ -1,4 +1,4 @@
-﻿import { z } from "zod";
+import { z } from "zod";
 import { ID_PATTERN } from "./collections";
 import { ORDER_STATUSES, PAYMENT_METHODS } from "./types";
 
@@ -23,10 +23,10 @@ export const stockAdjustSchema = z.object({
     .array(
       z.object({
         productId: idSchema,
-        variantKind: z.enum(["size", "color"]),
-        variantKey: z.string().min(1).max(80),
+        variantKind: z.enum(["total", "size", "color"]),
+        variantKey: z.string().max(80),
         /** Colour, for products with stock per size + colour (variantKey is then the size). */
-        color: z.string().min(1).max(80).optional(),
+        color: z.string().max(80).optional(),
         type: z.enum(["add", "remove", "set"]),
         quantity: z.number().int().min(0).max(1_000_000),
         reason: z.string().max(500),
@@ -46,8 +46,8 @@ export const posSaleSchema = z.object({
     .array(
       z.object({
         productId: idSchema,
-        size: z.string().min(1).max(40),
-        color: z.string().min(1).max(80),
+        size: z.string().max(40),
+        color: z.string().max(80),
         quantity: z.number().int().min(1).max(10_000),
         unitPrice: money.min(0),
       }),

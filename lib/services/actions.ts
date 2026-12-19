@@ -6,13 +6,13 @@
 import { db } from "../db";
 import { ApiError } from "../http";
 import type { Coupon, Customer, Order, OrderItem, OrderStatus, PaymentMethod, PaymentStatus, Product, StockAdjustmentType, StoreSettings } from "../types";
-import { ChangeSet, applyStock, lowStockNotice, money, round2, uid } from "./shared";
+import { ChangeSet, applyStock, isTotalOnlyStock, lowStockNotice, money, round2, uid } from "./shared";
 
 /* ---------------- Inventory ---------------- */
 
 export interface StockAdjustmentInput {
   productId: string;
-  variantKind: "size" | "color";
+  variantKind: "total" | "size" | "color";
   variantKey: string;
   /** Colour, for products with stock per size + colour (variantKey is then the size). */
   color?: string;
@@ -37,9 +37,10 @@ export async function adjustStock(inputs: StockAdjustmentInput[], by: string) {
       products.set(i.productId, r.product);
       results.push({ productId: i.productId, before: r.before, after: r.after });
       const delta = r.after - r.before;
+      const targetLabel = i.variantKind === "total" ? "total stock" : `${i.variantKind} ${i.variantKey}${i.color ? ` · ${i.color}` : ""}`;
       changes.activity(
         "inventory",
-        `Stock ${delta >= 0 ? "increased" : "reduced"} for “${r.product.name}” (${i.variantKind} ${i.variantKey}: ${r.before} → ${r.after})`,
+        `Stock ${delta >= 0 ? "increased" : "reduced"} for “${r.product.name}” (${targetLabel}: ${r.before} → ${r.after})`,
         at,
       );
     }
@@ -100,21 +101,42 @@ export async function updateOrderStatus(orderId: string, status: OrderStatus, no
     // Put the pairs back on the shelf when an order is cancelled or returned.
     for (const it of restock ? order.items : []) {
       const p = products.get(it.productId);
-      if (!p || !p.sizes.includes(it.size)) continue;
-      // Stock per size + colour: the pair goes back to its own size and colour (skipped if the colour was removed).
-      if (p.variantStock && !p.colors.some((c) => c.name === it.color)) continue;
-      const r = applyStock(changes, p, {
-        variantKind: "size",
-        variantKey: it.size,
-        color: p.variantStock ? it.color : undefined,
-        type: "add",
-        quantity: it.quantity,
-        reason: `Restocked from ${status.toLowerCase()} order ${order.number}`,
-        by,
-        at,
-      });
-      products.set(p.id, r.product);
-      changes.activity("inventory", `Stock increased for “${p.name}” (size ${it.size}: ${r.before} → ${r.after})`, at);
+      if (!p) continue;
+      const reason = `Restocked from ${status.toLowerCase()} order ${order.number}`;
+      if ((!it.size && !it.color) || (isTotalOnlyStock(p) && p.sizes.length === 0 && p.colors.length === 0)) {
+        const r = applyStock(changes, p, { variantKind: "total", variantKey: "", type: "add", quantity: it.quantity, reason, by, at });
+        products.set(p.id, r.product);
+        changes.activity("inventory", `Stock increased for “${p.name}” (total stock: ${r.before} → ${r.after})`, at);
+        continue;
+      }
+      if (it.size && p.sizes.includes(it.size)) {
+        const hasColors = !!p.variantStock && Object.keys(p.variantStock[it.size] ?? {}).length > 0;
+        if (hasColors && (!it.color || !p.colors.some((c) => c.name === it.color))) continue;
+        const r = applyStock(changes, p, {
+          variantKind: "size",
+          variantKey: it.size,
+          color: hasColors ? it.color : undefined,
+          type: "add",
+          quantity: it.quantity,
+          reason,
+          by,
+          at,
+        });
+        products.set(p.id, r.product);
+        changes.activity("inventory", `Stock increased for “${p.name}” (size ${it.size}: ${r.before} → ${r.after})`, at);
+        continue;
+      }
+      if (!it.size && it.color && p.colors.some((c) => c.name === it.color)) {
+        const r = applyStock(changes, p, { variantKind: "color", variantKey: it.color, type: "add", quantity: it.quantity, reason, by, at });
+        products.set(p.id, r.product);
+        changes.activity("inventory", `Stock increased for “${p.name}” (color ${it.color}: ${r.before} → ${r.after})`, at);
+        continue;
+      }
+      if (isTotalOnlyStock(p)) {
+        const r = applyStock(changes, p, { variantKind: "total", variantKey: "", type: "add", quantity: it.quantity, reason, by, at });
+        products.set(p.id, r.product);
+        changes.activity("inventory", `Stock increased for “${p.name}” (total stock: ${r.before} → ${r.after})`, at);
+      }
     }
     for (const p of products.values()) changes.put("products", p);
 
@@ -163,13 +185,12 @@ export async function completePosSale(input: PosSaleInput, cashier: string) {
       const c = await tx.get<Customer>("customers", input.customer.id);
       if (!c) throw new ApiError(400, "Attach a customer to keep a pending balance");
     }
-    // const need = new Map<string, { size: Map<string, number>; color: Map<string, number> }>();
-    const need = new Map<string, { size: Map<string, number>; color: Map<string, number>; variant: Map<string, { size: string; color: string; q: number }> }>();
+    const need = new Map<string, { total: number; size: Map<string, number>; color: Map<string, number>; variant: Map<string, { size: string; color: string; q: number }> }>();
     for (const l of input.lines) {
-      // const n = need.get(l.productId) ?? { size: new Map(), color: new Map() };
-      const n = need.get(l.productId) ?? { size: new Map(), color: new Map(), variant: new Map() };
-      n.size.set(l.size, (n.size.get(l.size) ?? 0) + l.quantity);
-      n.color.set(l.color, (n.color.get(l.color) ?? 0) + l.quantity);
+      const n = need.get(l.productId) ?? { total: 0, size: new Map(), color: new Map(), variant: new Map() };
+      n.total += l.quantity;
+      if (l.size) n.size.set(l.size, (n.size.get(l.size) ?? 0) + l.quantity);
+      if (l.color) n.color.set(l.color, (n.color.get(l.color) ?? 0) + l.quantity);
       const vk = `${l.size}\u0001${l.color}`;
       n.variant.set(vk, { size: l.size, color: l.color, q: (n.variant.get(vk)?.q ?? 0) + l.quantity });
       need.set(l.productId, n);
@@ -187,11 +208,23 @@ export async function completePosSale(input: PosSaleInput, cashier: string) {
     // ---- checks: stock may have changed since the item was added to the bill ----
     for (const [pid, n] of need) {
       const p = products.get(pid)!;
+      const totalOnly = (!p.sizes.length && !p.colors.length) || isTotalOnlyStock(p) || [...n.variant.values()].every((v) => !v.size && !v.color);
+      if (totalOnly) {
+        if (p.stock < n.total) throw new ApiError(409, `Only ${p.stock} left of ${p.name}`);
+        continue;
+      }
       if (p.variantStock) {
-        // Stock per size + colour: each size + colour must have enough.
         for (const { size, color, q } of n.variant.values()) {
-          const left = p.variantStock[size]?.[color] ?? 0;
-          if (left < q) throw new ApiError(409, `Only ${left} left of ${p.name} in size ${size}, ${color}`);
+          if (size && color && Object.keys(p.variantStock[size] ?? {}).length > 0) {
+            const left = p.variantStock[size]?.[color] ?? 0;
+            if (left < q) throw new ApiError(409, `Only ${left} left of ${p.name} in size ${size}, ${color}`);
+          } else if (size) {
+            const left = p.sizeStock[size] ?? 0;
+            if (left < q) throw new ApiError(409, `Only ${left} left of ${p.name} in size ${size}`);
+          } else if (color) {
+            const left = p.colorStock[color] ?? 0;
+            if (left < q) throw new ApiError(409, `Only ${left} left of ${p.name} in ${color}`);
+          }
         }
         continue;
       }
@@ -210,12 +243,39 @@ export async function completePosSale(input: PosSaleInput, cashier: string) {
 
     for (const [pid, n] of need) {
       const p = products.get(pid)!;
+      const totalOnly = (!p.sizes.length && !p.colors.length) || isTotalOnlyStock(p) || [...n.variant.values()].every((v) => !v.size && !v.color);
+      if (totalOnly) {
+        const cur = applyStock(changes, p, { variantKind: "total", variantKey: "", type: "remove", quantity: n.total, reason: `POS sale ${number}`, by: cashier, at: now }).product;
+        const next: Product = { ...cur, sold: (p.sold ?? 0) + n.total };
+        if ("updatedAt" in p) next.updatedAt = now;
+        changes.put("products", next);
+        lowStockNotice(changes, next, now, " after a store sale");
+        continue;
+      }
       if (p.variantStock) {
-        // Stock per size + colour: take each pair from its own size + colour (totals follow).
         let cur = p;
         let units = 0;
         for (const { size, color, q } of n.variant.values()) {
-          cur = applyStock(changes, cur, { variantKind: "size", variantKey: size, color, type: "remove", quantity: q, reason: `POS sale ${number}`, by: cashier, at: now }).product;
+          if (size && color && Object.keys(cur.variantStock?.[size] ?? {}).length > 0) {
+            cur = applyStock(changes, cur, { variantKind: "size", variantKey: size, color, type: "remove", quantity: q, reason: `POS sale ${number}`, by: cashier, at: now }).product;
+          } else if (size) {
+            cur = applyStock(changes, cur, { variantKind: "size", variantKey: size, type: "remove", quantity: q, reason: `POS sale ${number}`, by: cashier, at: now }).product;
+          } else if (color) {
+            cur = applyStock(changes, cur, { variantKind: "color", variantKey: color, type: "remove", quantity: q, reason: `POS sale ${number}`, by: cashier, at: now }).product;
+          }
+          units += q;
+        }
+        const next: Product = { ...cur, sold: (p.sold ?? 0) + units };
+        if ("updatedAt" in p) next.updatedAt = now;
+        changes.put("products", next);
+        lowStockNotice(changes, next, now, " after a store sale");
+        continue;
+      }
+      if (p.sizes.length === 0 && p.colors.length > 0) {
+        let cur = p;
+        let units = 0;
+        for (const [color, q] of n.color) {
+          cur = applyStock(changes, cur, { variantKind: "color", variantKey: color, type: "remove", quantity: q, reason: `POS sale ${number}`, by: cashier, at: now }).product;
           units += q;
         }
         const next: Product = { ...cur, sold: (p.sold ?? 0) + units };
