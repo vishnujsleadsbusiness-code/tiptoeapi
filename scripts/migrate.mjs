@@ -32,7 +32,7 @@ if (!["firebase", "mysql"].includes(from) || !["firebase", "mysql"].includes(to)
   process.exit(1);
 }
 
-const COLLECTIONS = ["products", "categories", "brands", "orders", "customers", "coupons", "banners", "reviews", "stock-history", "activities", "notifications"];
+const COLLECTIONS = ["products", "categories", "brands", "orders", "expenses", "customers", "coupons", "banners", "reviews", "stock-history", "activities", "notifications"];
 const META_KEYS = ["settings", "content", "admin", "counters"];
 const table = (c) => c.replace(/-/g, "_");
 

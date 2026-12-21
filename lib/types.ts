@@ -1,4 +1,4 @@
-﻿/** Shared data shapes. Kept in step with the admin panel's src/types/index.ts. */
+/** Shared data shapes. Kept in step with the admin panel's src/types/index.ts. */
 export type ID = string;
 
 export interface BaseEntity {
@@ -194,6 +194,32 @@ export interface BalanceCollection {
   reference?: string;
   by: string;
   at: string;
+}
+
+/* ---------- Expenses ---------- */
+
+export const EXPENSE_CATEGORIES = [
+  "Rent",
+  "Salary",
+  "Electricity & Utilities",
+  "Inventory Purchase",
+  "Shipping & Transport",
+  "Marketing",
+  "Maintenance",
+  "Supplies",
+  "Food & Refreshments",
+  "Other",
+] as const;
+export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
+
+export interface Expense extends BaseEntity {
+  title: string;
+  category: string;
+  amount: number;
+  /** Local date YYYY-MM-DD of the expense. */
+  date: string;
+  paymentMethod: PaymentMethod;
+  note?: string;
 }
 
 /* ---------- Customers ---------- */

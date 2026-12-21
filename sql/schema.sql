@@ -61,6 +61,20 @@ CREATE TABLE IF NOT EXISTS `orders` (
   KEY `idx_channel` (`channel`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS `expenses` (
+  `id` VARCHAR(64) NOT NULL,
+  `data` JSON NOT NULL,
+  `created_at` VARCHAR(40) GENERATED ALWAYS AS (LEFT(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(`data`, '$.createdAt')), 'null'), 40)) STORED,
+  `title` VARCHAR(191) GENERATED ALWAYS AS (LEFT(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(`data`, '$.title')), 'null'), 191)) STORED,
+  `category` VARCHAR(191) GENERATED ALWAYS AS (LEFT(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(`data`, '$.category')), 'null'), 191)) STORED,
+  `date` VARCHAR(191) GENERATED ALWAYS AS (LEFT(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(`data`, '$.date')), 'null'), 191)) STORED,
+  `saved_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  KEY `idx_created_at` (`created_at`),
+  KEY `idx_category` (`category`),
+  KEY `idx_date` (`date`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS `customers` (
   `id` VARCHAR(64) NOT NULL,
   `data` JSON NOT NULL,

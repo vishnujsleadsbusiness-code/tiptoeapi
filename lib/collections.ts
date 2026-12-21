@@ -8,6 +8,7 @@ export const COLLECTIONS = [
   "categories",
   "brands",
   "orders",
+  "expenses",
   "customers",
   "coupons",
   "banners",

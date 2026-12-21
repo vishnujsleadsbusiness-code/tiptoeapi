@@ -30,6 +30,11 @@ const COLUMNS: Partial<Record<Collection, Column[]>> = {
     { name: "payment_status", path: "paymentStatus" },
     { name: "channel", path: "channel", index: "index" },
   ],
+  expenses: [
+    { name: "title", path: "title" },
+    { name: "category", path: "category", index: "index" },
+    { name: "date", path: "date", index: "index" },
+  ],
   customers: [
     { name: "name", path: "name" },
     { name: "phone", path: "phone", index: "index" },
