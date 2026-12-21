@@ -375,6 +375,320 @@ export async function completePosSale(input: PosSaleInput, cashier: string) {
   });
 }
 
+/**
+ * Edits an existing in-store POS sale inside one transaction: reconciles stock deltas for any
+ * added, removed, or quantity-changed items, updates totals/customer/payment/notes, and logs history.
+ */
+export async function updatePosSale(orderId: string, input: PosSaleInput, by: string) {
+  if (!input.lines.length) throw new ApiError(400, "At least one item is required");
+
+  return db().transaction(async (tx) => {
+    const existing = await tx.get<Order>("orders", orderId);
+    if (!existing) throw new ApiError(404, "Order not found");
+    if (existing.channel !== "pos") throw new ApiError(400, "Only POS orders can be edited");
+    if (existing.status === "Cancelled" || existing.status === "Returned") {
+      throw new ApiError(400, `${existing.status} orders cannot be edited`);
+    }
+
+    const alreadyCollected = round2((existing.pos?.collections ?? []).reduce((a, c) => a + c.amount, 0));
+    const counterPaid =
+      input.paymentMethod === "Cash" && input.tendered !== undefined
+        ? Math.max(0, input.tendered)
+        : Math.max(0, round2(input.total - alreadyCollected));
+    const paid = round2(Math.min(input.total, counterPaid + alreadyCollected));
+    const balance = round2(Math.max(0, input.total - paid));
+    const change =
+      input.paymentMethod === "Cash" && input.tendered !== undefined
+        ? Math.max(0, round2(input.tendered - Math.max(0, round2(input.total - alreadyCollected))))
+        : undefined;
+
+    if (balance > 0) {
+      const c = await tx.get<Customer>("customers", input.customer.id);
+      if (!c) throw new ApiError(400, "Attach a customer to keep a pending balance");
+    }
+
+    // Group old and new lines by product and (size, color).
+    type LineAgg = {
+      total: number;
+      size: Map<string, number>;
+      color: Map<string, number>;
+      variant: Map<string, { size: string; color: string; q: number }>;
+    };
+    const emptyAgg = (): LineAgg => ({ total: 0, size: new Map(), color: new Map(), variant: new Map() });
+    const oldByProd = new Map<string, LineAgg>();
+    const newByProd = new Map<string, LineAgg>();
+    const oldItemSnapshot = new Map<string, OrderItem>();
+
+    for (const it of existing.items) {
+      const agg = oldByProd.get(it.productId) ?? emptyAgg();
+      agg.total += it.quantity;
+      if (it.size) agg.size.set(it.size, (agg.size.get(it.size) ?? 0) + it.quantity);
+      if (it.color) agg.color.set(it.color, (agg.color.get(it.color) ?? 0) + it.quantity);
+      const vk = `${it.size}\u0001${it.color}`;
+      agg.variant.set(vk, { size: it.size, color: it.color, q: (agg.variant.get(vk)?.q ?? 0) + it.quantity });
+      oldByProd.set(it.productId, agg);
+      oldItemSnapshot.set(`${it.productId}\u0001${vk}`, it);
+    }
+
+    for (const l of input.lines) {
+      const agg = newByProd.get(l.productId) ?? emptyAgg();
+      agg.total += l.quantity;
+      if (l.size) agg.size.set(l.size, (agg.size.get(l.size) ?? 0) + l.quantity);
+      if (l.color) agg.color.set(l.color, (agg.color.get(l.color) ?? 0) + l.quantity);
+      const vk = `${l.size}\u0001${l.color}`;
+      agg.variant.set(vk, { size: l.size, color: l.color, q: (agg.variant.get(vk)?.q ?? 0) + l.quantity });
+      newByProd.set(l.productId, agg);
+    }
+
+    const allProductIds = new Set([...oldByProd.keys(), ...newByProd.keys()]);
+    const products = new Map<string, Product>();
+    for (const pid of allProductIds) {
+      const p = await tx.get<Product>("products", pid);
+      if (p) products.set(pid, p);
+    }
+
+    // ---- checks ----
+    for (const pid of allProductIds) {
+      const oldAgg = oldByProd.get(pid) ?? emptyAgg();
+      const newAgg = newByProd.get(pid) ?? emptyAgg();
+      const p = products.get(pid);
+      if (!p) {
+        // Allow keeping an existing line of a later-deleted product if its quantity didn't increase.
+        for (const [vk, nv] of newAgg.variant) {
+          const ov = oldAgg.variant.get(vk)?.q ?? 0;
+          if (nv.q > ov) throw new ApiError(409, "A product in the bill no longer exists");
+        }
+        continue;
+      }
+
+      const allVariantKeys = new Set([...oldAgg.variant.keys(), ...newAgg.variant.keys()]);
+      const totalOnly =
+        (!p.sizes.length && !p.colors.length) ||
+        (isTotalOnlyStock(p) && p.stock > 0) ||
+        [...allVariantKeys].every((vk) => {
+          const v = newAgg.variant.get(vk) ?? oldAgg.variant.get(vk);
+          return !v?.size && !v?.color;
+        });
+
+      if (totalOnly) {
+        const delta = newAgg.total - oldAgg.total;
+        if (delta > 0 && p.stock < delta) throw new ApiError(409, `Only ${p.stock} more left of ${p.name}`);
+        continue;
+      }
+
+      if (p.variantStock) {
+        for (const vk of allVariantKeys) {
+          const nv = newAgg.variant.get(vk);
+          const ov = oldAgg.variant.get(vk);
+          const size = nv?.size ?? ov?.size ?? "";
+          const color = nv?.color ?? ov?.color ?? "";
+          const delta = (nv?.q ?? 0) - (ov?.q ?? 0);
+          if (delta <= 0) continue;
+          if (size && color && Object.keys(p.variantStock[size] ?? {}).length > 0) {
+            const left = p.variantStock[size]?.[color] ?? 0;
+            if (left < delta) throw new ApiError(409, `Only ${left} more left of ${p.name} in size ${size}, ${color}`);
+          } else if (size) {
+            const left = p.sizeStock[size] ?? 0;
+            if (left < delta) throw new ApiError(409, `Only ${left} more left of ${p.name} in size ${size}`);
+          } else if (color) {
+            const left = p.colorStock[color] ?? 0;
+            if (left < delta) throw new ApiError(409, `Only ${left} more left of ${p.name} in ${color}`);
+          }
+        }
+        continue;
+      }
+
+      const allSizes = new Set([...oldAgg.size.keys(), ...newAgg.size.keys()]);
+      for (const s of allSizes) {
+        const delta = (newAgg.size.get(s) ?? 0) - (oldAgg.size.get(s) ?? 0);
+        if (delta > 0 && (p.sizeStock[s] ?? 0) < delta) {
+          throw new ApiError(409, `Only ${p.sizeStock[s] ?? 0} more left of ${p.name} in size ${s}`);
+        }
+      }
+      const allColors = new Set([...oldAgg.color.keys(), ...newAgg.color.keys()]);
+      for (const c of allColors) {
+        const delta = (newAgg.color.get(c) ?? 0) - (oldAgg.color.get(c) ?? 0);
+        if (delta > 0 && (p.colorStock[c] ?? 0) < delta) {
+          throw new ApiError(409, `Only ${p.colorStock[c] ?? 0} more left of ${p.name} in ${c}`);
+        }
+      }
+    }
+
+    // ---- writes ----
+    const now = new Date().toISOString();
+    const changes = new ChangeSet();
+    const reason = `POS edit ${existing.number}`;
+
+    for (const pid of allProductIds) {
+      const p = products.get(pid);
+      if (!p) continue;
+      const oldAgg = oldByProd.get(pid) ?? emptyAgg();
+      const newAgg = newByProd.get(pid) ?? emptyAgg();
+      const allVariantKeys = new Set([...oldAgg.variant.keys(), ...newAgg.variant.keys()]);
+
+      // Skip untouched products completely.
+      const anyChange = [...allVariantKeys].some((vk) => (newAgg.variant.get(vk)?.q ?? 0) !== (oldAgg.variant.get(vk)?.q ?? 0));
+      if (!anyChange) continue;
+
+      const totalOnly =
+        (!p.sizes.length && !p.colors.length) ||
+        (isTotalOnlyStock(p) && p.stock > 0) ||
+        [...allVariantKeys].every((vk) => {
+          const v = newAgg.variant.get(vk) ?? oldAgg.variant.get(vk);
+          return !v?.size && !v?.color;
+        });
+
+      const unitDelta = newAgg.total - oldAgg.total;
+      let cur = p;
+
+      if (totalOnly) {
+        if (unitDelta !== 0) {
+          cur = applyStock(changes, cur, {
+            variantKind: "total",
+            variantKey: "",
+            type: unitDelta > 0 ? "remove" : "add",
+            quantity: Math.abs(unitDelta),
+            reason,
+            by,
+            at: now,
+          }).product;
+        }
+      } else if (p.variantStock) {
+        for (const vk of allVariantKeys) {
+          const nv = newAgg.variant.get(vk);
+          const ov = oldAgg.variant.get(vk);
+          const size = nv?.size ?? ov?.size ?? "";
+          const color = nv?.color ?? ov?.color ?? "";
+          const delta = (nv?.q ?? 0) - (ov?.q ?? 0);
+          if (delta === 0) continue;
+          const type = delta > 0 ? "remove" : "add";
+          const qty = Math.abs(delta);
+          if (size && color && cur.sizes.includes(size) && Object.keys(cur.variantStock?.[size] ?? {}).length > 0 && cur.colors.some((c) => c.name === color)) {
+            cur = applyStock(changes, cur, { variantKind: "size", variantKey: size, color, type, quantity: qty, reason, by, at: now }).product;
+          } else if (size && cur.sizes.includes(size)) {
+            cur = applyStock(changes, cur, { variantKind: "size", variantKey: size, type, quantity: qty, reason, by, at: now }).product;
+          } else if (color && cur.colors.some((c) => c.name === color)) {
+            cur = applyStock(changes, cur, { variantKind: "color", variantKey: color, type, quantity: qty, reason, by, at: now }).product;
+          } else {
+            cur = applyStock(changes, cur, { variantKind: "total", variantKey: "", type, quantity: qty, reason, by, at: now }).product;
+          }
+        }
+      } else if (p.sizes.length === 0 && p.colors.length > 0) {
+        const allColors = new Set([...oldAgg.color.keys(), ...newAgg.color.keys()]);
+        for (const c of allColors) {
+          const delta = (newAgg.color.get(c) ?? 0) - (oldAgg.color.get(c) ?? 0);
+          if (delta === 0) continue;
+          cur = applyStock(changes, cur, {
+            variantKind: "color",
+            variantKey: c,
+            type: delta > 0 ? "remove" : "add",
+            quantity: Math.abs(delta),
+            reason,
+            by,
+            at: now,
+          }).product;
+        }
+      } else {
+        const sizeStock = { ...cur.sizeStock };
+        const colorStock = { ...cur.colorStock };
+        const allSizes = new Set([...oldAgg.size.keys(), ...newAgg.size.keys()]);
+        for (const s of allSizes) {
+          const delta = (newAgg.size.get(s) ?? 0) - (oldAgg.size.get(s) ?? 0);
+          if (delta === 0) continue;
+          const before = sizeStock[s] ?? 0;
+          const after = delta > 0 ? Math.max(0, before - delta) : before + Math.abs(delta);
+          sizeStock[s] = after;
+          changes.put("stock-history", {
+            id: uid("stk_"),
+            productId: pid,
+            productName: cur.name,
+            sku: cur.sku,
+            variant: `Size ${s}`,
+            type: delta > 0 ? "remove" : "add",
+            quantity: Math.abs(delta),
+            before,
+            after,
+            reason,
+            by,
+            createdAt: now,
+          });
+        }
+        const allColors = new Set([...oldAgg.color.keys(), ...newAgg.color.keys()]);
+        for (const c of allColors) {
+          const delta = (newAgg.color.get(c) ?? 0) - (oldAgg.color.get(c) ?? 0);
+          if (delta === 0) continue;
+          const before = colorStock[c] ?? 0;
+          colorStock[c] = delta > 0 ? Math.max(0, before - delta) : before + Math.abs(delta);
+        }
+        cur = { ...cur, sizeStock, colorStock, stock: Object.values(sizeStock).reduce((a, b) => a + b, 0) };
+      }
+
+      const nextProd: Product = { ...cur, sold: Math.max(0, (p.sold ?? 0) + unitDelta) };
+      if ("updatedAt" in p) nextProd.updatedAt = now;
+      changes.put("products", nextProd);
+      if (unitDelta > 0) lowStockNotice(changes, nextProd, now, " after editing a store sale");
+    }
+
+    const items: OrderItem[] = input.lines.map((l) => {
+      const p = products.get(l.productId);
+      const snap = oldItemSnapshot.get(`${l.productId}\u0001${l.size}\u0001${l.color}`);
+      return {
+        productId: l.productId,
+        name: p?.name ?? snap?.name ?? "Product",
+        sku: p?.sku ?? snap?.sku ?? "",
+        image: p?.thumbnail ?? snap?.image ?? "",
+        size: l.size,
+        color: l.color,
+        quantity: l.quantity,
+        price: l.unitPrice,
+        cost: p?.costPrice ?? snap?.cost,
+      };
+    });
+
+    const nextOrder: Order = {
+      ...existing,
+      customerId: input.customer.id,
+      customerName: input.customer.name,
+      customerEmail: input.customer.email,
+      customerPhone: input.customer.phone,
+      items,
+      subtotal: input.subtotal,
+      discount: input.discount,
+      couponCode: input.couponCode,
+      tax: input.tax,
+      total: input.total,
+      paymentMethod: input.paymentMethod,
+      paymentStatus: balance > 0 ? "Pending" : "Paid",
+      notes: input.note?.trim() || undefined,
+      timeline: [
+        ...existing.timeline,
+        {
+          status: existing.status,
+          date: now,
+          note: `POS bill edited by ${by} · ${money(input.total)} (${input.paymentMethod}${balance > 0 ? `, ${money(balance)} pending` : ""})`,
+        },
+      ],
+      pos: {
+        ...existing.pos,
+        cashier: existing.pos?.cashier ?? by,
+        tendered: input.paymentMethod === "Cash" ? input.tendered : undefined,
+        change: input.paymentMethod === "Cash" && change ? change : undefined,
+        reference: input.paymentMethod !== "Cash" ? input.reference?.trim() || undefined : undefined,
+        roundOff: input.roundOff || undefined,
+        gstRate: input.gstRate,
+        paid: balance > 0 || alreadyCollected > 0 ? paid : undefined,
+        balance: balance > 0 ? balance : undefined,
+      },
+      updatedAt: now,
+    };
+
+    changes.put("orders", nextOrder);
+    changes.activity("order", `POS sale ${existing.number} edited by ${by} · ${money(input.total)}`, now);
+    await changes.save(tx);
+    return { order: JSON.parse(JSON.stringify(nextOrder)) as Order, changes: changes.toJSON() };
+  });
+}
+
 /* ---------------- Pending balances ---------------- */
 
 export async function collectBalance(customerId: string, amount: number, method: PaymentMethod, reference: string | undefined, by: string) {
